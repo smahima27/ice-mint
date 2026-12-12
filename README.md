@@ -20,12 +20,12 @@ curl -sS -X POST http://localhost:8080/credentials \
 
 ```sh
 make test   # unit tests plus HTTP and restart smoke checks
-make chaos  # kills the container and verifies automatic recovery
+make chaos  # verifies automatic recovery after POST /crash
 make logs   # follow structured access logs
 make down
 ```
 
-The smoke check validates both HTTP endpoints, then exercises `POST /crash` and `docker kill -s KILL`. Each recovery must return `/healthz` to 200 within ten seconds. Docker's restart policy requires the container to have been running for at least ten seconds before Docker automatically restarts it after a crash.
+The smoke check validates both endpoints, records the container's Docker `RestartCount` and start time, then calls `POST /crash`. It accepts only an HTTP 2xx response or the expected dropped connection, requires Docker to restart the container within ten seconds, and checks health and credential minting afterward. The service must run for ten seconds before the restart policy activates.
 
 ## Architecture and frty2 context
 
@@ -45,8 +45,17 @@ The `frty2` context was not defined in the project brief; this section preserves
 - Supply the shared secret through a secret manager and rotate it safely.
 - Restrict or remove the chaos endpoint from production builds and networks.
 - Set explicit request and connection limits, and export metrics for latency, error rates, and restart counts.
+- Reject colons in user IDs so the generated username keeps the expected single timestamp separator across strict TURN parsers.
+- `ThreadingHTTPServer` starts a thread per connection, so a reconnect flood can exhaust memory or CPU. Use bounded concurrency, a reverse proxy, or an async server such as Uvicorn with FastAPI at larger scale.
+- `MAX_CONCURRENT_REQUESTS` bounds active connections (default `64`); excess requests receive HTTP 503. Request sockets time out after five seconds.
+- User IDs must match `[A-Za-z0-9._@-]{1,64}` to keep TURN usernames parseable and bounded.
 - Use deployment readiness and termination grace periods that align with the five-second drain deadline.
-- Validate user ID length and allowed characters against the consuming TURN server's requirements.
+
+## Bugs Caught During Verification
+
+- The crash smoke test previously swallowed all `curl` errors and could pass without a crash. It now checks the response outcome and Docker restart metadata before validating both endpoints again.
+- An explicit `docker kill` behaved as a manual stop with this local `unless-stopped` setup. The automatic chaos test now uses `POST /crash`, which exits the process and exercises Docker's restart policy.
+- Shutdown previously stopped accepting requests immediately, making a draining health response unavailable while work was still in flight. The server now keeps answering health probes during the bounded drain window.
 
 ## How Codex was used
 
