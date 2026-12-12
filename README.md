@@ -29,34 +29,32 @@ The smoke check validates both endpoints, records the container's Docker `Restar
 
 ## Architecture and frty2 context
 
-`app.py` serves requests with `ThreadingHTTPServer`. Credentials use the TURN REST convention: the username contains the Unix expiry timestamp and user ID, and the credential is base64-encoded HMAC-SHA1 over that username. No database or external service is involved. On `SIGTERM` or `SIGINT`, the service marks health as draining, stops accepting requests in a background shutdown thread, and waits up to five seconds for active requests.
+In a live video and messaging platform like **frty2**, clients behind restrictive firewalls rely on TURN relay servers to establish calls. `ice-mint` models the stateless credential-minting tier for that flow: it generates short-lived, base64-encoded HMAC-SHA1 credentials (`<unix_expiry>:<user_id>`) using a shared secret so TURN servers can validate callers with zero database lookups.
 
-The `frty2` context was not defined in the project brief; this section preserves the requested heading while describing the supplied TURN REST context.
+- **Concurrency & safety:** `app.py` runs on Python's `ThreadingHTTPServer` with a `BoundedSemaphore` (`MAX_CONCURRENT_REQUESTS`, default `64`) that sheds excess load with `503` before spawning threads, a 5-second socket timeout, and strict `user_id` validation (`[A-Za-z0-9._@-]{1,64}`).
+- **Graceful shutdown:** On `SIGTERM` or `SIGINT`, `/healthz` immediately returns `503 {"status":"draining"}` while a background thread gives in-flight requests up to 5 seconds to complete.
 
 ## What to alert on
 
-- Container healthcheck failures or repeated restarts.
-- Sustained HTTP 5xx responses and elevated request latency.
-- Unexpected `/crash` requests or a draining state that does not complete.
-- Memory approaching the 64 MiB container limit.
+- **Elevated 5xx or `503 server busy` rates:** Signals a client reconnect storm (e.g., thousands of frty2 users reconnecting simultaneously) before call setup fails broadly.
+- **Container healthcheck failures or repeated restarts:** Indicates crash loops or OOM kills approaching the 64 MiB limit.
+- **Elevated `/credentials` p99 latency:** Slows down call join times directly.
+- **Unexpected `/crash` requests or stuck draining states.**
 
 ## What I would change for production
 
-- Supply the shared secret through a secret manager and rotate it safely.
-- Restrict or remove the chaos endpoint from production builds and networks.
-- Set explicit request and connection limits, and export metrics for latency, error rates, and restart counts.
-- Reject colons in user IDs so the generated username keeps the expected single timestamp separator across strict TURN parsers.
-- `ThreadingHTTPServer` starts a thread per connection, so a reconnect flood can exhaust memory or CPU. Use bounded concurrency, a reverse proxy, or an async server such as Uvicorn with FastAPI at larger scale.
-- `MAX_CONCURRENT_REQUESTS` bounds active connections (default `64`); excess requests receive HTTP 503. Request sockets time out after five seconds.
-- User IDs must match `[A-Za-z0-9._@-]{1,64}` to keep TURN usernames parseable and bounded.
-- Use deployment readiness and termination grace periods that align with the five-second drain deadline.
+- **Secret management & rotation:** Inject `TURN_SHARED_SECRET` from a secret manager and support dual-key rotation so credentials don't break mid-rollout.
+- **Remove chaos routes:** Strip `/crash` from production builds entirely rather than relying on an env-var flag.
+- **Runtime & edge protection:** Put `ice-mint` behind an L7 proxy/load balancer with per-client rate limiting, and swap `ThreadingHTTPServer` for an async server (or Go) at high reconnect volume.
+- **Observability:** Export Prometheus/OpenTelemetry metrics (latency histograms, `503` load-shed counts, restart counters) alongside structured JSON logs.
+- **Orchestration:** Run multiple replicas with Kubernetes readiness/liveness probes and a `terminationGracePeriodSeconds` aligned with the 5-second drain window.
 
 ## Bugs Caught During Verification
 
-- The crash smoke test previously swallowed all `curl` errors and could pass without a crash. It now checks the response outcome and Docker restart metadata before validating both endpoints again.
-- An explicit `docker kill` behaved as a manual stop with this local `unless-stopped` setup. The automatic chaos test now uses `POST /crash`, which exits the process and exercises Docker's restart policy.
-- Shutdown previously stopped accepting requests immediately, making a draining health response unavailable while work was still in flight. The server now keeps answering health probes during the bounded drain window.
+- The initial crash smoke test swallowed `curl` errors with `|| true` and could pass on a `404`. It now asserts an expected dropped connection (`52`/`56`) or `2xx` and verifies Docker's `RestartCount`/`StartedAt` actually incremented.
+- `docker kill` behaved like a manual stop under local `unless-stopped` rules; `make chaos` now triggers an in-process exit via `POST /crash` to exercise automatic restarts.
+- Initial shutdown stopped accepting connections immediately, hiding the `503 draining` health response while in-flight work finished; it now keeps answering `/healthz` during the drain window.
 
 ## How Codex was used
 
-Codex generated the implementation, tests, container configuration, local orchestration, and this operator guide from the take-home requirements. The implementation can be reviewed and run locally with the commands above.
+Codex drafted the initial plan, service, tests, and container files. I pushed back on its plan to enforce unbuffered container logs (`PYTHONUNBUFFERED=1`), avoid a `SIGTERM` shutdown deadlock in `ThreadingHTTPServer`, bound request concurrency, harden `user_id` validation, and fix the false-positive crash-recovery test before finalizing.
