@@ -2,3 +2,8 @@ __pycache__/
 *.py[cod]
 .git/
 .venv/
+.DS_Store
+.gitignore
+README.md
+test_app.py
+readme
