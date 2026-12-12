@@ -1,6 +1,6 @@
 # ice-mint
 
-Stateless HTTP service that mints short-lived TURN REST credentials for local development. It uses only Python's standard library.
+Stateless HTTP service that mints short-lived TURN REST credentials for local development. Python’s standard library provides the HTTP server, HMAC implementation and test runner, keeping the local setup free of third-party packages.
 
 ## Quickstart
 
@@ -14,7 +14,20 @@ curl -sS -X POST http://localhost:8080/credentials \
   -d '{"user_id":"alice","ttl_seconds":600}'
 ```
 
-`make up` builds the image, starts the container, and waits for `/healthz` to return 200. Defaults are local-only examples; configure `TURN_SHARED_SECRET`, `TURN_URIS`, and `PORT` for your environment. The Compose file enables `/crash` for chaos exercises. Do not expose that endpoint outside a local development environment.
+`make up` builds the image, starts the container, and waits for `/healthz` to return 200.
+
+## Local configuration
+
+Set these variables in your shell or a local `.env` file before running Compose. Use the configured port in the curl examples.
+
+| Variable | Default |
+| --- | --- |
+| `PORT` | `8080` on both host and container |
+| `TURN_SHARED_SECRET` | `local-dev-secret-change-in-prod` |
+| `TURN_URIS` | `stun:stun.example.local:3478,turn:turn.example.local:3478?transport=udp` |
+| `MAX_CONCURRENT_REQUESTS` | `64` |
+
+Compose binds to `127.0.0.1` and enables `POST /crash` for local testing. Running Python directly leaves the route disabled unless you set `ENABLE_CHAOS_ENDPOINTS=true`.
 
 ## Verification and chaos test
 
@@ -25,7 +38,7 @@ make logs   # follow structured access logs
 make down
 ```
 
-The smoke check validates both endpoints, records the container's Docker `RestartCount` and start time, then calls `POST /crash`. It accepts only an HTTP 2xx response or the expected dropped connection, requires Docker to restart the container within ten seconds, and checks health and credential minting afterward. The service must run for ten seconds before the restart policy activates.
+The smoke check validates both endpoints, records the container's Docker `RestartCount` and start time, then calls `POST /crash`. It accepts only an HTTP 2xx response or the expected dropped connection, then requires a higher restart count, a new start time and HTTP 200 from `/healthz` within ten seconds of issuing the crash request. It checks credential minting again after recovery. The ten-second warm-up before the crash is separate from the recovery deadline.
 
 ## Architecture and frty2 context
 
@@ -36,7 +49,7 @@ In a live video and messaging platform like **frty2**, clients behind restrictiv
 
 ## What to alert on
 
-- **Elevated 5xx or `503 server busy` rates:** Signals a client reconnect storm (e.g., thousands of frty2 users reconnecting simultaneously) before call setup fails broadly.
+- **Elevated 5xx or `503 server busy` rates:** Requests rejected before parsing log status 503 with null method and path. A spike can indicate a client reconnect storm (e.g., thousands of frty2 users reconnecting simultaneously) before call setup fails broadly.
 - **Container healthcheck failures or repeated restarts:** Indicates crash loops or OOM kills approaching the 64 MiB limit.
 - **Elevated `/credentials` p99 latency:** Slows down call join times directly.
 - **Unexpected `/crash` requests or stuck draining states.**
@@ -57,4 +70,4 @@ In a live video and messaging platform like **frty2**, clients behind restrictiv
 
 ## How Codex was used
 
-Codex drafted the initial plan, service, tests, and container files. I pushed back on its plan to enforce unbuffered container logs (`PYTHONUNBUFFERED=1`), avoid a `SIGTERM` shutdown deadlock in `ThreadingHTTPServer`, bound request concurrency, harden `user_id` validation, and fix the false-positive crash-recovery test before finalizing.
+I chose Python and asked for unbuffered logs, shutdown on a background thread to avoid deadlock, and a gated crash endpoint. Codex drafted the implementation, tests and container configuration. During review, Codex identified a false positive in the crash test and added checks for a real Docker restart and timely HTTP recovery. Codex ran the unit and Docker integration tests locally.

@@ -1,3 +1,5 @@
+import socket
+from unittest.mock import patch
 import json
 import threading
 import unittest
@@ -101,6 +103,33 @@ class HandlerTests(unittest.TestCase):
                 self.assertEqual(status, 400)
                 self.assertIn("user_id must be 1-64 characters", body["error"])
 
+    def test_malformed_json(self):
+        req = Request(self.base + "/credentials", data=b"{",
+                      headers={"Content-Type": "application/json"})
+        with self.assertRaises(HTTPError) as error:
+            urlopen(req, timeout=2)
+        with error.exception as response:
+            self.assertEqual(response.code, 400)
+            self.assertIn("error", json.load(response))
+
+    def test_invalid_ttl(self):
+        for ttl in (True, 1.5, "600", None):
+            with self.subTest(ttl=ttl):
+                status, _ = self.request("/credentials", "POST", {"ttl_seconds": ttl})
+                self.assertEqual(status, 400)
+
+    def test_crash_disabled(self):
+        with patch("app.os._exit") as exit_process:
+            self.assertEqual(self.request("/crash", "POST")[0], 404)
+            exit_process.assert_not_called()
+
+    def test_disconnect_before_request(self):
+        with patch.object(self.server, "handle_error") as on_error:
+            with socket.create_connection(self.server.server_address, timeout=2) as conn:
+                conn.shutdown(socket.SHUT_WR)
+                self.assertEqual(conn.recv(1), b"")
+            on_error.assert_not_called()
+
     def test_draining_health(self):
         self.state.draining.set()
         status, body = self.request("/healthz")
@@ -124,7 +153,11 @@ class HandlerTests(unittest.TestCase):
         slow_thread.start()
         try:
             self.assertTrue(started.wait(2))
-            status, body = request_json(base, "/healthz")
+            logged = threading.Event()
+            with patch("app.log_access", side_effect=lambda *args: logged.set()) as access:
+                status, body = request_json(base, "/healthz")
+                self.assertTrue(logged.wait(2))
+                self.assertEqual(access.call_args.args[:3], (None, None, 503))
             self.assertEqual(status, 503)
             self.assertEqual(body, {"error": "server busy"})
             self.assertEqual(state.active_requests, 1)

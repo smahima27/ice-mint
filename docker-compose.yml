@@ -2,17 +2,17 @@ services:
   ice-mint:
     build: .
     ports:
-      - "8080:8080"
+      - "127.0.0.1:${PORT:-8080}:${PORT:-8080}"
     environment:
-      PORT: "8080"
-      TURN_SHARED_SECRET: "local-dev-secret-change-in-prod"
-      TURN_URIS: "stun:stun.example.local:3478,turn:turn.example.local:3478?transport=udp"
+      PORT: "${PORT:-8080}"
+      TURN_SHARED_SECRET: "${TURN_SHARED_SECRET:-local-dev-secret-change-in-prod}"
+      TURN_URIS: "${TURN_URIS:-stun:stun.example.local:3478,turn:turn.example.local:3478?transport=udp}"
       MAX_CONCURRENT_REQUESTS: "${MAX_CONCURRENT_REQUESTS:-64}"
       ENABLE_CHAOS_ENDPOINTS: "true"
     restart: unless-stopped
     mem_limit: 64m
     healthcheck:
-      test: ["CMD-SHELL", "wget -q -O /dev/null http://127.0.0.1:8080/healthz || exit 1"]
+      test: ["CMD-SHELL", "wget -q -O /dev/null http://127.0.0.1:$${PORT}/healthz || exit 1"]
       interval: 5s
       timeout: 2s
       retries: 3
