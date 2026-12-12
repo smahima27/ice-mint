@@ -20,12 +20,12 @@ curl -sS -X POST http://localhost:8080/credentials \
 
 ```sh
 make test   # unit tests plus HTTP and restart smoke checks
-make chaos  # kills the container and verifies automatic recovery
+make chaos  # checks crash restart and docker kill recovery
 make logs   # follow structured access logs
 make down
 ```
 
-The smoke check validates both HTTP endpoints, then exercises `POST /crash` and `docker kill -s KILL`. Each recovery must return `/healthz` to 200 within ten seconds. Docker's restart policy requires the container to have been running for at least ten seconds before Docker automatically restarts it after a crash.
+The smoke check validates both HTTP endpoints, then exercises `POST /crash` and `docker kill -s KILL`. A process crash through `/crash` must be restarted automatically and return `/healthz` to 200 within ten seconds. An explicit `docker kill` is treated as a manual stop by Docker with `restart: unless-stopped`; that check starts the stopped container and verifies health recovery within ten seconds. The container is kept up for ten seconds before crash checks so the restart policy is active.
 
 ## Architecture and frty2 context
 
@@ -45,6 +45,8 @@ The `frty2` context was not defined in the project brief; this section preserves
 - Supply the shared secret through a secret manager and rotate it safely.
 - Restrict or remove the chaos endpoint from production builds and networks.
 - Set explicit request and connection limits, and export metrics for latency, error rates, and restart counts.
+- Reject colons in user IDs so the generated username keeps the expected single timestamp separator across strict TURN parsers.
+- `ThreadingHTTPServer` starts a thread per connection, so a reconnect flood can exhaust memory or CPU. Use bounded concurrency, a reverse proxy, or an async server such as Uvicorn with FastAPI at larger scale.
 - Use deployment readiness and termination grace periods that align with the five-second drain deadline.
 - Validate user ID length and allowed characters against the consuming TURN server's requirements.
 

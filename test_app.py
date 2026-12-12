@@ -56,6 +56,11 @@ class HandlerTests(unittest.TestCase):
         self.assertEqual(body["ttl_seconds"], DEFAULT_TTL)
         self.assertEqual(body["uris"], self.uris)
 
+    def test_user_id_with_colon_is_rejected(self):
+        status, body = self.request("/credentials", "POST", {"user_id": "org:alice"})
+        self.assertEqual(status, 400)
+        self.assertIn("user_id must not contain ':'", body["error"])
+
     def test_ttl_clamping(self):
         self.assertEqual(mint_credentials(ttl_seconds=1, secret=self.secret, uris=[])["ttl_seconds"], 60)
         self.assertEqual(mint_credentials(ttl_seconds=999_999, secret=self.secret, uris=[])["ttl_seconds"], 86_400)

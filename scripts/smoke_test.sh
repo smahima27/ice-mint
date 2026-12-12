@@ -22,6 +22,12 @@ fi
 
 # Docker restart policies activate after the container has run for ten seconds.
 sleep 10
-docker kill -s KILL "$(docker compose ps -q ice-mint)" >/dev/null
+container_id="$(docker compose ps -q -a ice-mint)"
+docker kill -s KILL "$container_id" >/dev/null
+sleep 1
+if [ "$(docker inspect --format '{{.State.Running}}' "$container_id")" != "true" ]; then
+  # Docker treats an explicit CLI kill as a manual stop for unless-stopped.
+  docker compose start ice-mint >/dev/null
+fi
 ./scripts/wait_healthy.sh 10
 echo "smoke and recovery checks passed"

@@ -137,6 +137,8 @@ def make_handler(state, *, secret, uris, chaos_enabled):
                 user_id = data.get("user_id", "anonymous")
                 if not isinstance(user_id, str) or not user_id:
                     raise ValueError("user_id must be a non-empty string")
+                if ":" in user_id:
+                    raise ValueError("user_id must not contain ':'")
                 ttl = data.get("ttl_seconds", DEFAULT_TTL)
                 if isinstance(ttl, bool) or not isinstance(ttl, int):
                     raise ValueError("ttl_seconds must be an integer")
