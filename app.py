@@ -80,6 +80,18 @@ class ServiceState:
                 self.active_condition.wait(remaining)
 
 
+def log_access(method, path, status, started):
+    if path == "/healthz" and status == 200:
+        return
+    print(json.dumps({
+        "timestamp": datetime.now(timezone.utc).isoformat(),
+        "method": method,
+        "path": path,
+        "status": status,
+        "latency_ms": round((time.monotonic() - started) * 1000, 2),
+    }, separators=(",", ":")), flush=True)
+
+
 def make_handler(state, *, secret, uris, chaos_enabled):
     class Handler(BaseHTTPRequestHandler):
         server_version = "ice-mint"
@@ -96,15 +108,13 @@ def make_handler(state, *, secret, uris, chaos_enabled):
             try:
                 super().finish()
             finally:
-                status = self._access_status
-                if urlsplit(self.path).path != "/healthz" or status != 200:
-                    print(json.dumps({
-                        "timestamp": datetime.now(timezone.utc).isoformat(),
-                        "method": self.command,
-                        "path": urlsplit(self.path).path,
-                        "status": status,
-                        "latency_ms": round((time.monotonic() - self._request_started) * 1000, 2),
-                    }, separators=(",", ":")), flush=True)
+                if hasattr(self, "path"):
+                    log_access(self.command, self.path.partition("?")[0],
+                               self._access_status, self._request_started)
+
+        def send_error(self, code, message=None, explain=None):
+            self._access_status = code
+            super().send_error(code, message, explain)
 
         def send_json(self, status, payload):
             body = json.dumps(payload, separators=(",", ":")).encode("utf-8")
@@ -177,6 +187,7 @@ class Server(ThreadingHTTPServer):
     def process_request(self, request, client_address):
         request.settimeout(REQUEST_TIMEOUT_SECONDS)
         if not self.request_slots.acquire(blocking=False):
+            started = time.monotonic()
             body = b'{"error":"server busy"}'
             response = (
                 b"HTTP/1.1 503 Service Unavailable\r\n"
@@ -190,6 +201,8 @@ class Server(ThreadingHTTPServer):
             except OSError:
                 pass
             finally:
+                # Rejected before parsing the request line.
+                log_access(None, None, 503, started)
                 self.shutdown_request(request)
             return
 

@@ -2,7 +2,7 @@
 
 up:
 	docker compose up -d --build
-	@./scripts/wait_healthy.sh 30
+	@./scripts/wait_healthy.sh 30 >/dev/null
 
 down:
 	docker compose down
