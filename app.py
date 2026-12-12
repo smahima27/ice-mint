@@ -5,6 +5,7 @@ import hashlib
 import hmac
 import json
 import os
+import re
 import signal
 import threading
 import time
@@ -17,6 +18,9 @@ MIN_TTL = 60
 MAX_TTL = 86_400
 DEFAULT_SECRET = "local-dev-secret-change-in-prod"
 DEFAULT_URIS = "stun:stun.example.local:3478,turn:turn.example.local:3478?transport=udp"
+DEFAULT_MAX_CONCURRENT_REQUESTS = 64
+REQUEST_TIMEOUT_SECONDS = 5.0
+USER_ID_PATTERN = re.compile(r"[A-Za-z0-9._@-]{1,64}\Z")
 
 
 def settings_from_env():
@@ -30,7 +34,15 @@ def settings_from_env():
     if not secret:
         raise ValueError("TURN_SHARED_SECRET must not be empty")
     uris = [value.strip() for value in os.environ.get("TURN_URIS", DEFAULT_URIS).split(",") if value.strip()]
-    return port, secret.encode("utf-8"), uris
+    try:
+        max_concurrent_requests = int(os.environ.get(
+            "MAX_CONCURRENT_REQUESTS", str(DEFAULT_MAX_CONCURRENT_REQUESTS)
+        ))
+        if max_concurrent_requests < 1:
+            raise ValueError
+    except ValueError as exc:
+        raise ValueError("MAX_CONCURRENT_REQUESTS must be a positive integer") from exc
+    return port, secret.encode("utf-8"), uris, max_concurrent_requests
 
 
 def mint_credentials(user_id="anonymous", ttl_seconds=DEFAULT_TTL, *, secret, uris, now=None):
@@ -76,7 +88,6 @@ def make_handler(state, *, secret, uris, chaos_enabled):
             return
 
         def setup(self):
-            state.enter_request()
             self._request_started = time.monotonic()
             self._access_status = 500
             super().setup()
@@ -94,7 +105,6 @@ def make_handler(state, *, secret, uris, chaos_enabled):
                         "status": status,
                         "latency_ms": round((time.monotonic() - self._request_started) * 1000, 2),
                     }, separators=(",", ":")), flush=True)
-                state.leave_request()
 
         def send_json(self, status, payload):
             body = json.dumps(payload, separators=(",", ":")).encode("utf-8")
@@ -117,6 +127,9 @@ def make_handler(state, *, secret, uris, chaos_enabled):
 
         def do_POST(self):
             path = urlsplit(self.path).path
+            if state.draining.is_set():
+                self.send_json(503, {"status": "draining"})
+                return
             if path == "/crash":
                 if not chaos_enabled:
                     self.send_json(404, {"error": "not found"})
@@ -135,10 +148,10 @@ def make_handler(state, *, secret, uris, chaos_enabled):
                 if not isinstance(data, dict):
                     raise ValueError("JSON body must be an object")
                 user_id = data.get("user_id", "anonymous")
-                if not isinstance(user_id, str) or not user_id:
-                    raise ValueError("user_id must be a non-empty string")
-                if ":" in user_id:
-                    raise ValueError("user_id must not contain ':'")
+                if not isinstance(user_id, str) or not USER_ID_PATTERN.fullmatch(user_id):
+                    raise ValueError(
+                        "user_id must be 1-64 characters using only letters, digits, '.', '_', '@', or '-'"
+                    )
                 ttl = data.get("ttl_seconds", DEFAULT_TTL)
                 if isinstance(ttl, bool) or not isinstance(ttl, int):
                     raise ValueError("ttl_seconds must be an integer")
@@ -153,28 +166,81 @@ def make_handler(state, *, secret, uris, chaos_enabled):
 class Server(ThreadingHTTPServer):
     daemon_threads = True
     allow_reuse_address = True
+    request_timeout = REQUEST_TIMEOUT_SECONDS
+
+    def __init__(self, server_address, handler_class, *, state, max_concurrent_requests):
+        super().__init__(server_address, handler_class)
+        self.state = state
+        self.request_slots = threading.BoundedSemaphore(max_concurrent_requests)
+        self.timeout = REQUEST_TIMEOUT_SECONDS
+
+    def process_request(self, request, client_address):
+        request.settimeout(REQUEST_TIMEOUT_SECONDS)
+        if not self.request_slots.acquire(blocking=False):
+            body = b'{"error":"server busy"}'
+            response = (
+                b"HTTP/1.1 503 Service Unavailable\r\n"
+                b"Content-Type: application/json; charset=utf-8\r\n"
+                b"Connection: close\r\n"
+                + f"Content-Length: {len(body)}\r\n\r\n".encode("ascii")
+                + body
+            )
+            try:
+                request.sendall(response)
+            except OSError:
+                pass
+            finally:
+                self.shutdown_request(request)
+            return
+
+        self.state.enter_request()
+        try:
+            super().process_request(request, client_address)
+        except Exception:
+            self.state.leave_request()
+            self.request_slots.release()
+            raise
+
+    def process_request_thread(self, request, client_address):
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            self.state.leave_request()
+            self.request_slots.release()
+
+
+def begin_shutdown(server, state):
+    if state.draining.is_set():
+        return
+    state.draining.set()
+
+    def drain_and_stop():
+        state.wait_for_requests(5)
+        server.shutdown()
+
+    threading.Thread(target=drain_and_stop, name="server-shutdown", daemon=True).start()
 
 
 def run():
-    port, secret, uris = settings_from_env()
+    port, secret, uris, max_concurrent_requests = settings_from_env()
     state = ServiceState()
     chaos_enabled = os.environ.get("ENABLE_CHAOS_ENDPOINTS", "false").lower() == "true"
-    server = Server(("0.0.0.0", port), make_handler(state, secret=secret, uris=uris,
-                                                   chaos_enabled=chaos_enabled))
+    server = Server(
+        ("0.0.0.0", port),
+        make_handler(state, secret=secret, uris=uris, chaos_enabled=chaos_enabled),
+        state=state,
+        max_concurrent_requests=max_concurrent_requests,
+    )
 
-    def begin_shutdown(_signum, _frame):
-        if state.draining.is_set():
-            return
-        state.draining.set()
-        threading.Thread(target=server.shutdown, name="server-shutdown", daemon=True).start()
+    def handle_signal(_signum, _frame):
+        begin_shutdown(server, state)
 
-    signal.signal(signal.SIGTERM, begin_shutdown)
-    signal.signal(signal.SIGINT, begin_shutdown)
+    signal.signal(signal.SIGTERM, handle_signal)
+    signal.signal(signal.SIGINT, handle_signal)
     try:
         server.serve_forever(poll_interval=0.1)
     finally:
         state.draining.set()
-        state.wait_for_requests(5)
         server.server_close()
 
 
